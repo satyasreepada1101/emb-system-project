@@ -1,508 +1,210 @@
-# Real-Time Acoustic Source Localization and Direction Tracking Using a Microcontroller-Based Microphone Array
+# Real-Time Acoustic Source Localization with a Microphone Array
 
-## 1. Project Overview
+An ESP32-based sound direction tracker. Four analog microphones estimate where a sound is coming from across a 0°–180° front arc, a servo turns to face it, and a live browser dashboard shows the radar, microphone levels, and calibration data over USB serial (Web Serial API).
 
-This project is a real-time acoustic source localization system built using an ESP32 microcontroller, four analog microphones, and a servo motor.
-
-The system:
-
-- Captures sound activity from four microphones.
-- Calibrates the background noise level of each microphone.
-- Estimates the direction of an acoustic source over a 0°–180° front-facing field.
-- Smooths the estimated direction to reduce sudden servo movements.
-- Rotates an SG90 servo toward the detected sound source.
-- Displays live direction, microphone levels, thresholds, signal strengths, and servo position on a browser dashboard.
-- Provides microphone recalibration through a hardware push button.
-
-The method used is **amplitude-based localization**. It compares the relative sound intensity received by the microphones. It does not use TDOA (Time Difference of Arrival).
+**Live dashboard:** https://satyasreepada1101.github.io/emb-system-project/
 
 ---
 
-## 2. System Architecture
+## Features
 
-The project has three main parts:
+- Four-microphone array with per-microphone noise calibration
+- Amplitude-based direction estimation (not TDOA)
+- Weighted local estimation with endpoint handling at 0° and 180°
+- Adaptive smoothing and multi-reading confirmation to avoid jittery servo motion
+- SG90 servo that points toward the detected source
+- Browser dashboard with radar, meters, thresholds, and light/dark theme
+- Hardware button for recalibration (hold for 2 seconds)
+- No cloud service and no serial bridge: the browser talks to the ESP32 directly
+
+## How It Works
 
 ```mermaid
 flowchart LR
-    M[Four MAX9814<br/>microphones]
-    E[ESP32<br/>real-time processing]
-    L[Green and yellow<br/>status LEDs]
-    S[SG90 servo motor]
-    T[USB serial<br/>JSON telemetry]
-    P[Python local server<br/>server.py]
-    D[Browser dashboard<br/>index.html]
+    M[4 × MAX9814<br/>microphones]
+    E[ESP32<br/>sampling and processing]
+    S[SG90 servo]
+    L[Status LEDs]
+    T[USB serial<br/>115200 baud, JSON]
+    D[Browser dashboard<br/>Web Serial]
 
-    M -->|Analog sound signals| E
-    E -->|System and detection status| L
-    E -->|Direction command| S
-    E -->|115200 baud| T
-    T --> P
-    P --> D
+    M -->|Analog signals| E
+    E -->|Angle| S
+    E -->|System and detection| L
+    E --> T --> D
 ```
 
-### Project files
+1. **Calibration:** For about 30 seconds, the firmware measures background activity on each microphone and sets a per-microphone detection threshold from the median noise floor.
+2. **Measurement:** Every 600 ms the firmware averages peak-to-peak ADC activity (20 ms windows) on each microphone.
+3. **Estimation:** Activity above threshold becomes a strength value. The strongest microphone and its valid neighbours are combined in a weighted average to get the angle.
+4. **Confirmation and smoothing:** Two consecutive detections are required. The angle is then smoothed (faster when the source moves more than 25°).
+5. **Output:** The servo moves to `180° − angle`, and telemetry is sent to the dashboard.
 
-```text
-project-root/
-├── code/
-│   └── code.ino       ESP32 firmware
-├── index.html         Browser dashboard
-├── server.py          Local web server
-└── README.md          Project documentation
-```
+## Hardware
 
----
-
-## 3. Hardware Used
-
-| Component | Quantity | Purpose |
+| Component | Qty | Purpose |
 |---|---:|---|
-| ESP32-WROOM-32 | 1 | Microcontroller and ADC processing |
-| MAX9814 microphone module | 4 | Analog sound-level input |
-| SG90 servo motor | 1 | Physically points toward the estimated direction |
-| Push button | 1 | Recalibration control |
-| Green LED | 1 | System active indicator |
-| Yellow LED | 1 | Sound detected indicator |
-| Resistors, jumper wires, breadboard | As required | Circuit connections |
-| USB cable | 1 | Programming and serial communication |
+| ESP32-WROOM-32 | 1 | Sampling, processing, control |
+| MAX9814 microphone amplifier module | 4 | Analog sound input |
+| SG90 servo motor | 1 | Points toward the sound source |
+| Push button | 1 | Recalibration |
+| Green LED | 1 | System active |
+| Yellow LED | 1 | Sound direction detected |
+| Resistors, jumper wires, breadboard | – | Wiring |
+| USB cable | 1 | Power, programming, serial data |
 
-The ESP32 and all modules must share a common ground.
+All modules must share a common ground with the ESP32.
 
----
-
-## 4. Pin Configuration
-
-The pin assignments are defined at the beginning of `code/code.ino`.
+### Pin configuration
 
 | Device | ESP32 GPIO |
 |---|---:|
-| Microphone 1 | GPIO 32 |
-| Microphone 2 | GPIO 33 |
-| Microphone 3 | GPIO 34 |
-| Microphone 4 | GPIO 35 |
-| Servo signal | GPIO 18 |
-| Push button | GPIO 27 |
-| Green system LED | GPIO 25 |
-| Yellow direction LED | GPIO 26 |
+| Microphone 1 | 32 |
+| Microphone 2 | 33 |
+| Microphone 3 | 34 |
+| Microphone 4 | 35 |
+| Servo signal | 18 |
+| Push button (to GND) | 27 |
+| Green system LED | 25 |
+| Yellow direction LED | 26 |
 
-### Microphone direction mapping
+### Microphone placement
 
 | Microphone | Direction |
 |---|---:|
-| Mic 1 | 0° — left |
+| Mic 1 | 0° (left) |
 | Mic 2 | 60° |
 | Mic 3 | 120° |
-| Mic 4 | 180° — right |
+| Mic 4 | 180° (right) |
 
-The front direction is 90°.
+The front direction is 90°. The button uses the ESP32 internal pull-up (`INPUT_PULLUP`), so it reads `LOW` when pressed.
 
-### Button connection
-
-The push button is connected between **GPIO 27 and GND**. The firmware uses:
-
-```cpp
-pinMode(BUTTON_PIN, INPUT_PULLUP);
-```
-
-Therefore, the button reads `LOW` when it is pressed.
-
----
-
-## 5. Firmware: `code/code.ino`
-
-The Arduino sketch contains the complete real-time sensing, processing, control, and telemetry logic.
-
-### 5.1 Initialization
-
-During `setup()` the firmware:
-
-1. Starts serial communication at **115200 baud**.
-2. Configures the ESP32 ADC with 12-bit resolution.
-3. Configures the four microphone pins as analog inputs.
-4. Sets 11 dB ADC attenuation for the microphone signals.
-5. Configures the button using the internal pull-up resistor.
-6. Configures the two status LEDs.
-7. Attaches the servo using the `ESP32Servo` library.
-8. Positions the servo initially at 90°.
-9. Starts automatic microphone calibration.
-
-### 5.2 Microphone activity measurement
-
-The function `readSoundWindow()` measures the peak-to-peak variation of each microphone signal during a 20 ms window.
-
-For every microphone:
+## Repository Structure
 
 ```text
-activity = maximum ADC reading - minimum ADC reading
+.
+├── code/
+│   └── code.ino      ESP32 firmware (Arduino)
+├── index.html        Browser dashboard (served via GitHub Pages)
+├── .github/          GitHub configuration
+├── .gitignore
+└── README.md
 ```
 
-A larger peak-to-peak value indicates stronger sound activity.
+## Firmware
 
-### 5.3 Automatic noise calibration
-
-The function `calibrateNoise()` collects 150 sound windows over approximately 30 seconds.
-
-For each microphone:
-
-1. The 150 activity samples are sorted.
-2. The median value is selected as the noise floor.
-3. A detection threshold is calculated.
-
-The threshold uses:
-
-```text
-margin = maximum of:
-         minimum noise margin
-         noise floor × (noise multiplier - 1)
-
-threshold = maximum of:
-            minimum threshold
-            noise floor + margin
-```
-
-Current calibration constants:
+The firmware is in [`code/code.ino`](code/code.ino) and uses the `ESP32Servo` library. Key settings are defined at the top of the file.
 
 | Setting | Value |
 |---|---:|
-| Calibration duration | 30 seconds |
-| Number of windows | 150 |
-| Window duration | 20 ms |
+| Calibration duration | 30 s (150 windows) |
+| Window length | 20 ms |
+| Listening interval | 600 ms |
 | Minimum threshold | 180 |
 | Minimum noise margin | 100 |
 | Noise multiplier | 1.35 |
-
-Using the median reduces the effect of occasional loud sounds during calibration.
-
-### 5.4 Normalized microphone strength
-
-After calibration, each microphone's usable sound strength is calculated as:
-
-```text
-if activity <= threshold:
-    strength = 0
-else:
-    strength = (activity - threshold) × microphone gain
-```
-
-The four microphone gains are currently initialized equally:
-
-```cpp
-float micGain[4] = {1.0, 1.0, 1.0, 1.0};
-```
-
-These values can be tuned later to compensate for differences between microphone modules.
-
-### 5.5 Direction estimation
-
-The function `estimateDirection()` determines the sound direction in several stages:
-
-1. Calculate the normalized strength of all four microphones.
-2. Find the microphone with the greatest strength.
-3. Reject the reading if the strongest signal is below the minimum detection strength.
-4. Check whether the strongest microphone is Mic 1 or Mic 4 and handle endpoint directions.
-5. Consider only neighboring microphones.
-6. Ignore a neighboring microphone if its strength is less than the configured minimum ratio.
-7. Calculate a weighted average using the strongest microphone and valid neighbors.
-8. Limit the result to the local region around the strongest microphone.
-
-This local weighted approach prevents a distant microphone from pulling the result to an unrealistic direction.
-
-Important detection settings:
-
-| Setting | Value |
-|---|---:|
 | Minimum detection strength | 40 |
-| Minimum neighboring strength ratio | 0.12 |
+| Neighbour minimum ratio | 0.12 |
 | Endpoint dominance ratio | 1.20 |
 | Required consecutive detections | 2 |
+| Smoothing (normal / fast) | 0.35 / 0.75 (fast when change ≥ 25°) |
+| Servo range | 10° – 170° |
+| Minimum servo movement | 3° |
+| Button debounce | 50 ms |
+| Recalibration hold time | 2 s |
 
-Two consecutive valid detections are required before the system accepts a direction as confirmed.
+Microphone gains (`micGain`) are currently all `1.0` and can be tuned per microphone.
 
-### 5.6 Adaptive smoothing
+### Button and LEDs
 
-The function `smoothAngle()` reduces jitter in the estimated direction.
-
-- Normal direction changes use a smoothing factor of `0.35`.
-- Large direction changes of 25° or more use a faster factor of `0.75`.
-
-This allows the system to remain stable for small fluctuations while responding quickly when the sound source moves significantly.
-
-### 5.7 Servo control
-
-The servo direction is reversed to match the physical mounting arrangement:
-
-```text
-servo target = 180 - estimated sound angle
-```
-
-Servo limits:
-
-| Setting | Value |
-|---|---:|
-| Minimum servo angle | 10° |
-| Maximum servo angle | 170° |
-| Minimum movement change | 3° |
-
-The servo is moved only when the new target differs sufficiently from its current position.
-
-### 5.8 Button controls
-
-The button is debounced using a 50 ms debounce interval.
-
-| Button action | System response |
+| Action | Result |
 |---|---|
 | Short press | No action |
-| Hold for 2 seconds | Start microphone recalibration |
-
-### 5.9 LED indicators
+| Hold for 2 seconds | Recalibrate microphones |
 
 | LED | Meaning |
 |---|---|
-| Green LED | System is active or calibrating |
-| Yellow LED off | No sound direction currently detected |
-| Yellow LED on | Sound direction detected |
+| Green on | System active or calibrating |
+| Yellow on | Sound direction detected |
 
----
+### Serial telemetry
 
-## 6. Serial Telemetry
-
-The ESP32 sends newline-separated JSON messages at **115200 baud**.
-
-### Calibration messages
-
-Examples:
-
-```json
-{"event":"calibration","progress":50}
-```
+The ESP32 sends newline-delimited JSON at 115200 baud. Example detection message:
 
 ```json
 {
-  "event":"calibration_values",
-  "noiseFloor":[42,45,40,47],
-  "thresholds":[180,180,180,180]
+  "event": "detected",
+  "detected": true,
+  "strongestMic": 2,
+  "angle": 74.5,
+  "smoothedAngle": 76.1,
+  "servoAngle": 104,
+  "mics": [310, 480, 260, 90],
+  "strength": [130.0, 300.0, 80.0, 0.0],
+  "noiseFloor": [42, 45, 40, 47],
+  "thresholds": [180, 180, 180, 180]
 }
 ```
 
-### Detection telemetry
+Other event types: `system_ready`, `calibration_started`, `calibration`, `calibration_values`, `calibration_complete`, `recalibration_started`, `system_started`, `button_pressed`, `button_hold`, `button_released`, `button_long_press`, `confirming`, `no_sound`.
 
-The firmware sends values such as:
+## Dashboard
 
-```json
-{
-  "event":"detected",
-  "detected":true,
-  "strongestMic":2,
-  "angle":74.5,
-  "smoothedAngle":76.1,
-  "servoAngle":104,
-  "mics":[310,480,260,90],
-  "strength":[130.0,300.0,80.0,0.0],
-  "noiseFloor":[42,45,40,47],
-  "thresholds":[180,180,180,180]
-}
-```
+[`index.html`](index.html) is a single-page dashboard that:
 
-The dashboard uses these values to update the radar, direction readout, servo position, microphone meters, thresholds, and calibration information.
+- Connects to the ESP32 with the Web Serial API (**Connect device** / **Disconnect**)
+- Draws a 0°–180° radar with the current bearing
+- Shows the strongest microphone, servo position, and four microphone meters
+- Shows noise floors, thresholds, normalized strength, and calibration progress
+- Supports light and dark themes
 
-Supported event types include:
+**Browser requirement:** Microsoft Edge or Google Chrome (Web Serial is not supported in Firefox or Safari).
 
-- `system_ready`
-- `calibration_started`
-- `calibration`
-- `calibration_values`
-- `calibration_complete`
-- `recalibration_started`
-- `system_started`
-- `button_pressed`
-- `button_hold`
-- `button_released`
-- `button_long_press`
-- `confirming`
-- `detected`
-- `no_sound`
+## Running the Project
 
----
+### 1. Flash the firmware
 
-## 7. Browser Dashboard: `index.html`
+1. Install the Arduino IDE, the ESP32 board package, and the `ESP32Servo` library.
+2. Open `code/code.ino`, select your ESP32 board and COM port.
+3. Upload, then wait for the automatic calibration to finish (about 30 seconds).
 
-The dashboard is a single-page interface designed for live demonstration.
+### 2. Open the dashboard
 
-It displays:
+1. Open https://satyasreepada1101.github.io/emb-system-project/ in Edge or Chrome.
+2. Close the Arduino Serial Monitor (only one application can use the serial port at a time).
+3. Click **Connect device** and select the ESP32 port.
+4. Keep background noise steady during calibration, then make sounds from different directions.
 
-- Project title and ESP32 connection status.
-- A 0°–180° semicircular direction radar.
-- Current estimated bearing.
-- Strongest microphone.
-- Servo position.
-- Four microphone activity meters.
-- Calibrated thresholds and noise floors.
-- Normalized microphone signal strength.
-- Calibration progress.
-- Recalibration button feedback.
+No local server is needed; the page runs entirely in the browser.
 
-### Dashboard features
+## Demonstration Procedure
 
-- **Connect device:** Opens the browser's Web Serial device selector.
-- **Disconnect:** Closes the active serial connection.
-- **Light/Dark mode:** Changes the dashboard theme and remembers the selection.
-- **Live radar:** Draws the latest detected direction.
-- **Responsive presentation layout:** The main desktop dashboard fits in one screen for demonstration.
+1. Power the ESP32 and wait for calibration to finish.
+2. Keep the microphone array fixed.
+3. Connect the dashboard.
+4. Make a sound on the left: expect a reading near 0°.
+5. Make a sound in front: expect a reading near 90°.
+6. Make a sound on the right: expect a reading near 180°.
+7. Confirm the servo turns toward the source.
+8. Hold the button for 2 seconds to recalibrate.
 
-The dashboard does not require a cloud service or a separate serial bridge. The browser communicates directly with the ESP32 using the Web Serial API.
+## Limitations
 
-### Browser requirement
+- Direction is estimated from amplitude, not arrival-time differences, so accuracy is limited.
+- Results depend on microphone placement and matching, room acoustics, and reflections.
+- Only the 0°–180° front arc is measured.
+- Microphone gains are equal by default and may need tuning.
+- The dashboard requires a Web Serial-capable browser.
 
-Use a recent version of **Microsoft Edge or Google Chrome**. Web Serial is not supported in all browsers.
+## Future Improvements
 
----
+- Automatic per-microphone gain calibration
+- TDOA or cross-correlation for better localization
+- More microphones for finer angular resolution
+- Store calibration in non-volatile memory
+- Wireless telemetry (Wi-Fi or Bluetooth)
+- Frequency-based sound filtering and classification
 
-## 8. Local Web Server: `server.py`
+## Author
 
-The Python server exists to serve `index.html` from `localhost`.
-
-It uses only Python's standard library:
-
-```python
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-```
-
-### Server behavior
-
-- Binds to `127.0.0.1`.
-- Uses port `8000`.
-- Serves files from the project root directory.
-- Uses `ThreadingHTTPServer` to handle browser requests.
-- Adds a `Cache-Control: no-store` header so the browser receives the latest dashboard during development.
-- Requires no external Python packages.
-
-The dashboard should be opened through the server instead of directly from the file system because Web Serial requires a secure/allowed browser context such as `localhost`.
-
----
-
-## 9. How to Run the Project
-
-### Step 1: Install requirements
-
-Install:
-
-- Arduino IDE
-- ESP32 board support for Arduino
-- `ESP32Servo` library
-- Python 3
-- Microsoft Edge or Google Chrome
-
-### Step 2: Upload the firmware
-
-1. Open `code/code.ino` in Arduino IDE.
-2. Select the ESP32 board.
-3. Select the correct USB serial port.
-4. Upload the sketch.
-5. Wait for automatic calibration to complete.
-
-### Step 3: Start the dashboard server
-
-Open a terminal inside the project root folder and run:
-
-```powershell
-python server.py
-```
-
-The server starts at:
-
-```text
-http://localhost:8000
-```
-
-### Step 4: Connect the dashboard
-
-1. Open `http://localhost:8000` in Edge or Chrome.
-2. Close Arduino Serial Monitor if it is open.
-3. Click **Connect device**.
-4. Select the ESP32 serial port.
-5. Allow serial access.
-6. Keep normal background noise during calibration.
-7. Generate a sound from different directions and observe the radar and servo.
-
-Only one application should use the ESP32 serial port at a time.
-
----
-
-## 10. Demonstration Procedure
-
-For a classroom demonstration:
-
-1. Power the ESP32 and allow the 30-second calibration to finish.
-2. Keep the microphone array in a fixed physical arrangement.
-3. Open the dashboard and connect to the ESP32.
-4. Produce a sound near the left side and observe a direction near 0°.
-5. Produce a sound in front and observe a direction near 90°.
-6. Produce a sound near the right side and observe a direction near 180°.
-7. Show that the servo moves toward the estimated source.
-8. Press the button briefly to confirm that no action is taken.
-9. Hold the button for two seconds to demonstrate recalibration.
-
----
-
-## 11. GitHub Pages Deployment
-
-The dashboard can be hosted using GitHub Pages instead of running `server.py`.
-The root `index.html` is published directly from the `main` branch.
-
-To enable it:
-
-1. Open the repository on GitHub.
-2. Go to **Settings → Pages**.
-3. Set the source to **Deploy from a branch**.
-4. Select the `main` branch and the `/ (root)` folder.
-5. Save the settings and wait for GitHub Pages to build the site.
-6. Open the generated HTTPS Pages URL in Microsoft Edge or Google Chrome.
-
-Connect the ESP32 to the same laptop that is running the browser. The hosted
-page communicates directly with the USB serial device using the Web Serial API,
-so `server.py` is not required when using GitHub Pages.
-
----
-
-## 12. Design Choices and Advantages
-
-- **Individual calibration:** Compensates for different microphone noise levels.
-- **Median noise estimation:** Reduces the effect of occasional disturbances.
-- **Normalized strength:** Makes microphone comparison more meaningful.
-- **Local weighted estimation:** Produces smoother and more realistic directions.
-- **Endpoint handling:** Improves accuracy near 0° and 180°.
-- **Adaptive smoothing:** Balances stability and response speed.
-- **Consecutive detection confirmation:** Reduces false servo movements.
-- **Direct Web Serial communication:** Avoids a separate serial-to-web bridge.
-- **Live visual feedback:** Makes the system easier to understand during demonstration.
-
----
-
-## 13. Limitations and Future Improvements
-
-### Current limitations
-
-- The current method estimates direction from signal amplitude rather than arrival-time differences.
-- Accuracy depends on microphone placement, microphone matching, and room acoustics.
-- Reflections and echoes can affect the measured sound levels.
-- The system estimates direction only in the 0°–180° front hemisphere.
-- The microphone gain values are currently equal and may require physical calibration.
-- The browser dashboard requires a compatible browser with Web Serial support.
-
-### Possible future improvements
-
-- Calibrate individual microphone gains automatically.
-- Use TDOA or cross-correlation for improved localization.
-- Add more microphones for finer angular resolution.
-- Add a graphical confidence indicator.
-- Store calibration values in non-volatile memory.
-- Add wireless telemetry using Wi-Fi or Bluetooth.
-- Apply digital filtering and frequency-based sound classification.
-
----
-
-## 14. Summary
-
-This project demonstrates a complete embedded acoustic direction-tracking system. The ESP32 performs real-time analog acquisition, calibration, signal processing, direction estimation, smoothing, and servo control. The Python server provides a local browser environment, while the dashboard presents the live system state in a clear visual form.
-
-The result is an interactive microphone-array platform suitable for demonstrating embedded systems, signal processing, actuator control, and real-time human-machine interfaces.
+**Satya Sreepada**, B.Tech, Semester 5, Embedded Systems project.
